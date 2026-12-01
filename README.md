@@ -544,6 +544,8 @@ Every `VICTORY_...` switch is described in a comment where the code reads it. Th
 | `VICTORY_BVH_BUILDER` | launcher: "Ray tracing" (off) | the title's ray tracing (slow; before the ReVIctory traversal changes, broken) |
 | `VICTORY_BVH_PAGE_REUSE` | on (in the code) | a 128-byte box node's second half is read through its first half's copy when both lie in one 64 KiB page (`0`: looked up again, as before; ReVIctory d6b7c52) |
 | `VICTORY_LOAD_CLUSTER` | on (in the code) | runs of 2 or more global loads from one base within 256 bytes take one look at the directory and vectorised loads (`0`: each on its own, as before; ReVIctory 925ac0a) |
+| `VICTORY_BVH_ONE_ARENA` | on (in the code) | the 64 MiB arenas of title memory by address are tiles of 2 GiB reserved buffers on the card, one view per pool (`0`: a buffer and a view per arena, as before; ReVIctory 925ac0a). Not switched by it: once 2,048 pages came from faults (no more are taken then), the shaders' fault notes go to a buffer on the card and are no longer read |
+| `VICTORY_BVH_COLD_SKIP` | on (in the code) | pooled arenas and the directory that nothing of the layer's wrote for 8 frames are not brought up (their write watch is not asked) (`0`: every copy each time, as before; ReVIctory 925ac0a) |
 
 ## How it works, and the findings
 

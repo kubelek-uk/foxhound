@@ -452,25 +452,43 @@ impl Own {
         let read = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
         let write = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
         let dest = D3D12_RESOURCE_STATE_COPY_DEST;
-        let (mut first, mut last) = (Vec::new(), Vec::new());
+        // The chunks of one arena pool (`memory.rs`) are copies over one
+        // resource: its states are those of all of them, so a barrier is made
+        // once per resource, not per copy (ReVIctory 925ac0a). Each entry:
+        // the resource, whether any of its copies is in `COPY_DEST`, takes
+        // pairs, and is read by the hash pass after.
+        let mut by_buffer: Vec<(*mut std::ffi::c_void, &ID3D12Resource, bool, bool, bool)> = Vec::new();
         for ((shadow, _), copy) in dirty.iter().zip(&self.copies) {
+            let card_offset = shadow.card_offset();
             for &(a, from, n) in &copy.runs {
                 // SAFETY: the caller's; live buffers, ranges inside them.
-                unsafe { list.CopyBufferRegion(&shadow.buffer, a as u64, &self.memory.buffer, from, n as u64) };
+                unsafe { list.CopyBufferRegion(&shadow.buffer, card_offset + a as u64, &self.memory.buffer, from, n as u64) };
             }
-            let mut state = (looked(shadow) || !copy.runs.is_empty()).then_some(dest);
-            if copy.pairs.1 > 0 {
+            let in_dest = looked(shadow) || !copy.runs.is_empty();
+            let pairs = copy.pairs.1 > 0;
+            let hashed = shadow.card_has_before() && (!copy.runs.is_empty() || pairs);
+            let raw = shadow.buffer.as_raw();
+            if let Some(entry) = by_buffer.iter_mut().find(|e| e.0 == raw) {
+                entry.2 |= in_dest;
+                entry.3 |= pairs;
+                entry.4 |= hashed;
+            } else {
+                by_buffer.push((raw, &shadow.buffer, in_dest, pairs, hashed));
+            }
+        }
+        let (mut first, mut last) = (Vec::new(), Vec::new());
+        for &(_, buffer, in_dest, pairs, hashed) in &by_buffer {
+            let mut state = in_dest.then_some(dest);
+            if pairs {
                 if let Some(was) = state {
-                    first.push(transition(&shadow.buffer, was, write));
+                    first.push(transition(buffer, was, write));
                 }
                 state = Some(write);
             }
-            let hashed = shadow.card_has_before();
             if let Some(was) = state
                 && hashed
-                && (!copy.runs.is_empty() || copy.pairs.1 > 0)
             {
-                last.push(transition(&shadow.buffer, was, read));
+                last.push(transition(buffer, was, read));
             }
         }
         // SAFETY: the caller's; live objects.
