@@ -512,6 +512,9 @@ Every `VICTORY_...` switch is described in a comment where the code reads it. Th
 | `VICTORY_PASSES_HOT` | launcher: `1` | the helper threads are woken at each submission's start (µs they wait awake; `0`: off). By Dastano (PR #13) |
 | `VICTORY_PRELUDE_POOL` | on (in the code) | the small lists that run before a list's work come from a shared pool while that work runs (`0`: each list keeps its own: about 1,100 alive instead of about 190) |
 | `VICTORY_WIDE_THREADS` | three eighths of the logical processors, 2 to 8 | the threads that copy changed title buffers for a submission (it was a quarter, 2 to 6) |
+| `VICTORY_FAST_CORES` | `2` | which of the layer's threads are kept on the fast cores (`0`: none; `1`: only those a frame waits for one by one; `2`: their helpers too; `3`: also the list and descriptor threads) |
+| `VICTORY_FAST_CORES_LIST` | not set | the fast cores named by hand, as Task Manager numbers the logical processors (`0-7`, `0,2,4,6`); wins over what is found. The log's line "fast cores" says what was used |
+| `VICTORY_FAST_CORES_CACHE` | on (in the code) | where Windows gives every core the same class (Ryzen AI 300: Zen 5 and Zen 5c), the cores under the largest level 3 cache, then the highest clock, are the fast ones; nothing where all caches look alike (`0`: not, as before) |
 | `VICTORY_HELPER_PRIORITY` | `1` | the layer's threads that a frame waits for run above normal priority (`0`: normal) |
 | `VICTORY_PRELUDE_UPLOADS`, `VICTORY_SHOW_NEW_LATER`, `VICTORY_TABLED_REREAD` | on | texture upload order and slot changes (flicker, device losses) |
 | `VICTORY_SYNC_IN_PLACE`, `VICTORY_SPANS_QUICK`, `VICTORY_HEAP_SYNC_AT_SUBMIT` | on | cheaper descriptor-heap bookkeeping |
