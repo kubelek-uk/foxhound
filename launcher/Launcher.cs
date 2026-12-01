@@ -483,6 +483,10 @@ namespace Foxhound
                     new string[] { "0.6", "0.8", "1.0", "1.3", "1.6" },
                     new string[] { "Darker (0.6)", "As tested (0.8)", "Brighter (1.0)", "Bright (1.3)", "Brightest (1.6)" },
                     "Ray tracing is off: an estimate stands in for the light that reaches rooms and shadows indirectly. This is the share of that estimate that is used; a higher value lifts dark rooms and shadows."),
+                new Opt("raytracing", "Ray tracing", false, "off",
+                    new string[] { "off", "on" },
+                    new string[] { "Off (the estimate above stands in; tested)", "On (the title's own, experimental)" },
+                    "On: the title builds its ray-tracing structures and traces its indirect light, reflections and lamp shadows itself (VICTORY_BVH_BUILDER=1); the estimate of \"Dark areas\" is then not used. Much slower: before the traversal changes taken from ReVIctory it ran at about 3 fps with a broken picture on the tested PC, and they are not measured on a card yet. The first run with it on compiles the builder's pipelines while you play. After restart."),
                 new Opt("fps", "Frame rate", false, "title",
                     new string[] { "title", "40", "60" },
                     new string[] { "30 fps (the title's own)", "40 fps (experimental)", "60 fps (up to 60; uneven in busy scenes)" },
@@ -540,7 +544,7 @@ namespace Foxhound
             "VICTORY_FRAME_INTERVAL_MS", "VICTORY_RECORD", "VICTORY_LOG", "VICTORY_GAME_DIR", "VICTORY_LEVELS_ON_DEMAND", "VICTORY_RIPE_BLOCKS",
             "VICTORY_AMBIENT", "VICTORY_AMBIENT_AIR", "VICTORY_AMBIENT_SPECULAR", "VICTORY_DISPLAY", "VICTORY_LAUNCHER_KEYS", "VICTORY_CONTROLS_FILE",
             "VICTORY_PLACED_ORDER", "VICTORY_FRAMEGEN_FRAMES", "VICTORY_DATA_DIR", "VICTORY_GAMERTAG", "VICTORY_TEARING", "VICTORY_FSR_FRAMEGEN", "VICTORY_LEAVE_OUT", "VICTORY_HELPER_PRIORITY", "VICTORY_FG_RECT", "VICTORY_FG_BARS_CLEAR",
-            "VICTORY_FAST_CORES", "VICTORY_FAST_CORES_LIST", "VICTORY_FAST_CORES_CACHE",
+            "VICTORY_FAST_CORES", "VICTORY_FAST_CORES_LIST", "VICTORY_FAST_CORES_CACHE", "VICTORY_BVH_BUILDER",
         };
 
         public static bool SeriesS(Store s) { return s.Get("resolution", "1440") == "1080"; }
@@ -599,6 +603,8 @@ namespace Foxhound
             // models missing, ~19,600 waiting; off, as the layer's default, they load)
             if (textures == "ondemand") env["VICTORY_LEVELS_ON_DEMAND"] = "1";
             env["VICTORY_AMBIENT"] = s.Get("ambient", "0.8");
+            // The title's own ray tracing (the light estimate turns itself off while the builder runs).
+            if (s.Get("raytracing", "off") == "on") env["VICTORY_BVH_BUILDER"] = "1";
             env["VICTORY_DISPLAY"] = s.Get("display", "fullscreen");
             // Water without its tiled light (the two programs that leave black tiles on NVIDIA).
             if (s.Get("water", "light") == "nopatches") env["VICTORY_LEAVE_OUT"] = env["VICTORY_LEAVE_OUT"] + ",5dc3b25986622949,6f225b641c5b0708";

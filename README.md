@@ -541,7 +541,9 @@ Every `VICTORY_...` switch is described in a comment where the code reads it. Th
 | `VICTORY_SETTINGS_DUMP`, `VICTORY_SETTINGS_SET` | not set | diagnostics: the title's graphics settings written to a file when they change; single fields of them set (hex `offset:value`) |
 | `VICTORY_WC_BAR`, `VICTORY_COPY_BESIDE` | off | measured 2026-11-28 and left off: the first flickers and breaks faces, the second makes textures load late |
 | `VICTORY_FRAME_INTERVAL_MS` | off | experimental: the title's own 30 fps setting patched to a higher rate |
-| `VICTORY_BVH_BUILDER` | off | the title's ray tracing (slow, broken) |
+| `VICTORY_BVH_BUILDER` | launcher: "Ray tracing" (off) | the title's ray tracing (slow; before the ReVIctory traversal changes, broken) |
+| `VICTORY_BVH_PAGE_REUSE` | on (in the code) | a 128-byte box node's second half is read through its first half's copy when both lie in one 64 KiB page (`0`: looked up again, as before; ReVIctory d6b7c52) |
+| `VICTORY_LOAD_CLUSTER` | on (in the code) | runs of 2 or more global loads from one base within 256 bytes take one look at the directory and vectorised loads (`0`: each on its own, as before; ReVIctory 925ac0a) |
 
 ## How it works, and the findings
 

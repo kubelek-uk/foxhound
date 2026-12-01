@@ -2791,6 +2791,10 @@ impl<'a> Lower<'a> {
             }
             let mut i = 0;
             while i < p.blocks[b].insts.len() {
+                if let Some(next) = self.try_global_load_cluster(b, i)? {
+                    i = next;
+                    continue;
+                }
                 self.inst(b, i)?;
                 if let Some(end) = self.sections.get(&b).and_then(|s| s.get(&i)).map(|s| s.end) {
                     for j in i + 1..end {
@@ -3486,7 +3490,7 @@ impl<'a> Lower<'a> {
     /// another block.
     /// With `store`, a page that is not to be written ([`super::shader::MEMORY_READ_ONLY`])
     /// is the null view.
-    fn memory(&mut self, lo: V, hi: V, guard: Option<V>, store: bool) -> (V, V) {
+    pub(super) fn memory_lookup(&mut self, lo: V, hi: V, guard: Option<V>, store: bool) -> (V, V, V, V) {
         use super::shader::{MEMORY_FAULTS, MEMORY_PAGES, MEMORY_READ_ONLY, SLOT_FAULTS, SLOT_MEMORY, USER_MEMORY_BASE};
         let c = self.cur;
         let (i32t, res) = (self.s.t.i32, self.s.t.res_ret);
@@ -3531,9 +3535,12 @@ impl<'a> Lower<'a> {
         let faults = self.s.root_uav_handle(SLOT_FAULTS);
         let noting = self.begin_guarded(Some(missing));
         let c = self.cur;
-        let place = self.s.m.bin(c, Bin::URem, page, places);
+        // `MEMORY_FAULTS` is a power of two (4096); bitmask + select avoids a
+        // 32-bit unsigned modulo (`URem`) while keeping slot 0 reserved.
         let one = k(self, 1);
-        let place = self.s.m.bin(c, Bin::Add, place, one);
+        let hashed = self.s.m.bin(c, Bin::And, page, places);
+        let is_zero = self.s.m.cmp(c, pred::EQ, hashed, zero);
+        let place = self.s.m.select(c, is_zero, one, hashed);
         let k2 = k(self, 2);
         let place = self.s.m.bin(c, Bin::Shl, place, k2);
         let void = self.s.t.void;
@@ -3548,7 +3555,8 @@ impl<'a> Lower<'a> {
         );
         self.end_guarded(noting, &[]);
         let c = self.cur;
-        self.page_there = Some(self.s.m.cmp(c, pred::NE, copy, zero));
+        let mapped = self.s.m.cmp(c, pred::NE, copy, zero);
+        self.page_there = Some(mapped);
         let copy = if store {
             let closed = self.s.m.cmp(c, pred::SLT, number, zero);
             self.s.m.select(c, closed, zero, copy)
@@ -3556,15 +3564,80 @@ impl<'a> Lower<'a> {
             copy
         };
         let base = self.host_word(RootType::Other(USER_MEMORY_BASE), 0, 0);
+        let k64k = k(self, 0xFFFF);
+        let within = self.s.m.bin(c, Bin::And, lo, k64k);
+        let byte = self.s.m.bin(c, Bin::Add, start, within);
+        (copy, base, byte, mapped)
+    }
+
+    /// Uniform raw-UAV handle for any wave-uniform directory copy (`base + copy`,
+    /// e.g. `s_load_dword*` whose address lives in SGPRs): `nonuniform = false`
+    /// with no branch and no descriptor waterfall.
+    pub(super) fn memory_handle_uniform(&mut self, base: V, copy: V) -> V {
+        let c = self.cur;
+        let slot = self.s.m.bin(c, Bin::Add, base, copy);
+        let coherent = if crate::spill::is_spilled(self.x.native) { 0x4000 } else { 0 };
+        self.s.heap_handle(c, slot, false, false, (11 | 0x1000 | coherent, 0))
+    }
+
+    /// Non-uniform raw-UAV handle for any directory copy (`base + copy`).
+    pub(super) fn memory_handle_dynamic(&mut self, base: V, copy: V) -> V {
+        let c = self.cur;
         let slot = self.s.m.bin(c, Bin::Add, base, copy);
         // The builder's threads read what others of the dispatch wrote (a
         // refit climbs from children to parents): globally coherent.
         let coherent = if crate::spill::is_spilled(self.x.native) { 0x4000 } else { 0 };
-        let h = self.s.heap_handle(c, slot, false, true, (11 | 0x1000 | coherent, 0));
-        let k64k = k(self, 0xFFFF);
-        let within = self.s.m.bin(c, Bin::And, lo, k64k);
-        let byte = self.s.m.bin(c, Bin::Add, start, within);
+        self.s.heap_handle(c, slot, false, true, (11 | 0x1000 | coherent, 0))
+    }
+
+    /// Looks up title memory in the directory and returns `(handle, byte)`
+    /// using the non-uniform heap handle (for stores, atomics, and root views).
+    fn memory(&mut self, lo: V, hi: V, guard: Option<V>, store: bool) -> (V, V) {
+        let (copy, base, byte, _) = self.memory_lookup(lo, hi, guard, store);
+        let h = self.memory_handle_dynamic(base, copy);
         (h, byte)
+    }
+
+    /// Reads `count` dwords from `handle` at `start_byte + base_off + offset`,
+    /// four at a time.
+    pub(super) fn raw_load_words(
+        &mut self,
+        handle: V,
+        start_byte: V,
+        base_off: Option<V>,
+        offset: u32,
+        count: u32,
+        align_bytes: u32,
+    ) -> Vec<V> {
+        let (undef, align) = (self.s.m.undef(self.s.t.i32), self.s.m.i32(align_bytes));
+        let mut out = Vec::with_capacity(count as usize);
+        for start in (0..count).step_by(4) {
+            let n = (count - start).min(4);
+            let node_byte = offset + 4 * start;
+            let mut byte = start_byte;
+            let c = self.cur;
+            if let Some(b) = base_off {
+                byte = self.s.m.bin(c, Bin::Add, byte, b);
+            }
+            if node_byte != 0 {
+                let k = self.s.m.i32(node_byte);
+                byte = self.s.m.bin(c, Bin::Add, byte, k);
+            }
+            let mask = self.s.m.i8((1u8 << n) - 1);
+            let r = self.s.op(
+                c,
+                "rawBufferLoad.f32",
+                Attr::ReadOnly,
+                self.s.t.res_ret,
+                139,
+                &[handle, byte, undef, mask, align],
+            );
+            for k in 0..n {
+                let f = self.s.m.extract(c, r, k);
+                out.push(self.as_int(f));
+            }
+        }
+        out
     }
 
     /// The title address in the root view `src` is built around, in a program
@@ -3622,6 +3695,197 @@ impl<'a> Lower<'a> {
         Some((h, byte))
     }
 
+    /// If instruction `(b, j)` is a `global_load_dword{,x2,x3,x4}` reading title
+    /// memory by VGPR pair address (not inside an ordered section), returns
+    /// `(base_lo_val, base_hi_val, dst_reg, byte_offset, dword_count)`.
+    fn global_load_info(&self, b: usize, j: usize) -> Option<(Value, Value, u8, i32, u8)> {
+        if self.sections.get(&b).is_some_and(|s| s.contains_key(&j)) {
+            return None;
+        }
+        if !self.scalar.get(&(b, j)).is_some_and(|a| a.param == MEMORY) {
+            return None;
+        }
+        let inst = &self.x.p.blocks[b].insts[j];
+        let Fields::Flat {
+            dst: Some(Operand::Vector { reg: dreg, .. }),
+            addr: Some(Operand::Vector { reg: areg, .. }),
+            saddr,
+            offset,
+            lds: false,
+            ..
+        } = &inst.fields
+        else {
+            return None;
+        };
+        if !matches!(saddr, None | Some(Operand::Scalar { code: NULL, .. })) {
+            return None;
+        }
+        let n = match inst.name().strip_prefix("global_load_")? {
+            "dword" => 1u8,
+            "dwordx2" => 2,
+            "dwordx3" => 3,
+            "dwordx4" => 4,
+            _ => return None,
+        };
+        let lo = inst.read(Reg::V(*areg))?;
+        let hi = inst.read(Reg::V(*areg + 1))?;
+        Some((lo, hi, *dreg, i32::from(*offset), n))
+    }
+
+    /// Coalesces a run of 2+ consecutive `global_load_*` instructions in block
+    /// `b` starting at `i` that share the same SSA 64-bit base pointer and lane
+    /// guard within a 256-byte window (e.g. a TLAS instance's 3x4 transform
+    /// matrix loaded by 7 back-to-back instructions).
+    ///
+    /// On the single-page fast path (100% of aligned nodes/structs), performs
+    /// ONE `SLOT_MEMORY` lookup, ONE `SLOT_FAULTS` check, ONE non-uniform heap
+    /// handle, and vectorized `dwordx4` `rawBufferLoad`s across contiguous
+    /// dword runs; falls back to per-load lookups only if an unaligned window
+    /// straddles a 64 KiB page boundary.
+    fn try_global_load_cluster(&mut self, b: usize, i: usize) -> Result<Option<usize>, Stop> {
+        if !super::load_cluster() {
+            return Ok(None);
+        }
+        let Some((base_lo, base_hi, dreg0, off0, n0)) = self.global_load_info(b, i) else {
+            return Ok(None);
+        };
+        let (Ok(lo_base), Ok(hi_base)) = (self.i32_of(base_lo), self.i32_of(base_hi)) else {
+            return Ok(None);
+        };
+        let guard_key = self.x.st.guards[b][i];
+        let mut items: Vec<(usize, u8, i32, u8)> = vec![(i, dreg0, off0, n0)];
+        let mut min_off = off0;
+        let mut max_end = off0 + 4 * i32::from(n0);
+        for j in i + 1..self.x.p.blocks[b].insts.len() {
+            let Some((lo_j, hi_j, dreg_j, off_j, n_j)) = self.global_load_info(b, j) else {
+                break;
+            };
+            if lo_j != base_lo || hi_j != base_hi || self.x.st.guards[b][j] != guard_key {
+                break;
+            }
+            if (off_j - off0) % 4 != 0 {
+                break;
+            }
+            let new_min = min_off.min(off_j);
+            let new_max = max_end.max(off_j + 4 * i32::from(n_j));
+            if new_max - new_min > 256 {
+                break;
+            }
+            min_off = new_min;
+            max_end = new_max;
+            items.push((j, dreg_j, off_j, n_j));
+        }
+        if items.len() < 2 {
+            return Ok(None);
+        }
+        // foxhound: the lane guard as the one-at-a-time path takes it
+        // (`memory_flat`); where it cannot be had, each load goes that path,
+        // which leaves only its own result missing instead of refusing the
+        // program.
+        let Ok(guard) = self.guard(b, i) else {
+            return Ok(None);
+        };
+        self.root_copy = None;
+        let zero = self.s.m.i32(0);
+        let gate = self.begin_guarded(guard);
+        let (lo_min, hi_min) = self.address_plus(lo_base, hi_base, min_off);
+        let span = (max_end - min_off) as u32;
+
+        // Collect sorted unique dword offsets relative to `min_off` and group
+        // them into contiguous runs for vectorized `dwordx4` `rawBufferLoad`s.
+        let mut rel_dwords: Vec<u32> = Vec::new();
+        for &(_, _, off_j, n_j) in &items {
+            let start_dw = ((off_j - min_off) / 4) as u32;
+            for k in 0..u32::from(n_j) {
+                rel_dwords.push(start_dw + k);
+            }
+        }
+        rel_dwords.sort_unstable();
+        rel_dwords.dedup();
+        let mut runs: Vec<(u32, u32)> = Vec::new();
+        for &dw in &rel_dwords {
+            if let Some(last) = runs.last_mut()
+                && last.0 + last.1 == dw
+            {
+                last.1 += 1;
+            } else {
+                runs.push((dw, 1));
+            }
+        }
+
+        let load_fast = |l: &mut Self| -> Vec<V> {
+            let (h, byte0) = l.memory(lo_min, hi_min, None, false);
+            let mut by_dw: HashMap<u32, V> = HashMap::with_capacity(rel_dwords.len());
+            for &(run_start, run_len) in &runs {
+                let words = l.raw_load_words(h, byte0, None, run_start * 4, run_len, 4);
+                for (k, w) in words.into_iter().enumerate() {
+                    by_dw.insert(run_start + k as u32, w);
+                }
+            }
+            let mut out = Vec::new();
+            for &(_, _, off_j, n_j) in &items {
+                let start_dw = ((off_j - min_off) / 4) as u32;
+                for k in 0..u32::from(n_j) {
+                    out.push(by_dw[&(start_dw + k)]);
+                }
+            }
+            out
+        };
+
+        let loaded = if span <= 4 {
+            load_fast(self)
+        } else {
+            let head = self.cur;
+            let (k_mask, k_limit) = (self.s.m.i32(0xFFFF), self.s.m.i32(0x1_0000 - span));
+            let within = self.s.m.bin(head, Bin::And, lo_min, k_mask);
+            let fits = self.s.m.cmp(head, pred::IULE, within, k_limit);
+            let (fast_block, slow_block, join) = (
+                self.s.m.new_block(),
+                self.s.m.new_block(),
+                self.s.m.new_block(),
+            );
+            self.s
+                .m
+                .terminate(head, Term::CondBr(fits, fast_block, slow_block));
+            self.cur = fast_block;
+            let fast_vals = load_fast(self);
+            let fast_end = self.cur;
+            self.s.m.terminate(fast_end, Term::Br(join));
+            self.cur = slow_block;
+            let mut slow_vals = Vec::with_capacity(fast_vals.len());
+            for &(_, _, off_j, n_j) in &items {
+                let (lo_j, hi_j) = self.address_plus(lo_base, hi_base, off_j);
+                let (hj, bj) = self.memory(lo_j, hi_j, None, false);
+                slow_vals.extend(self.raw_load_words(hj, bj, None, 0, u32::from(n_j), 4));
+            }
+            let slow_end = self.cur;
+            self.s.m.terminate(slow_end, Term::Br(join));
+            self.cur = join;
+            let i32t = self.s.t.i32;
+            fast_vals
+                .into_iter()
+                .zip(slow_vals)
+                .map(|(f, s)| {
+                    let phi = self.s.m.phi(join, i32t);
+                    self.s.m.set_phi(phi, vec![(f, fast_end), (s, slow_end)]);
+                    phi
+                })
+                .collect()
+        };
+
+        let pairs: Vec<(V, V)> = loaded.into_iter().map(|v| (v, zero)).collect();
+        let final_vals = self.end_guarded(gate, &pairs);
+        let mut cursor = 0;
+        for &(j, dreg_j, _, n_j) in &items {
+            let inst_j = &self.x.p.blocks[b].insts[j];
+            for k in 0..n_j {
+                self.write(inst_j, Reg::V(dreg_j + k), final_vals[cursor], guard);
+                cursor += 1;
+            }
+        }
+        Ok(Some(i + items.len()))
+    }
+
     /// `global_load_*`, `global_store_*` and `global_atomic_*` on title
     /// memory by address (`resource::MEMORY`): the address is the VGPR
     /// pair, each lane its own.
@@ -3667,21 +3931,14 @@ impl<'a> Lower<'a> {
             let Some(Operand::Vector { reg, .. }) = *dst else {
                 return Err("a global load result");
             };
-            let (h, byte) = self.memory(lo, hi, guard, false);
-            let c = self.cur;
-            let mask = self.s.m.i8((1u8 << n) - 1);
-            let r = self.s.op(
-                c,
-                "rawBufferLoad.f32",
-                Attr::ReadOnly,
-                res,
-                139,
-                &[h, byte, iu, mask, align],
-            );
-            for k in 0..n {
-                let x = self.s.m.extract(c, r, u32::from(k));
-                let x = self.as_int(x);
-                self.write(inst, Reg::V(reg + k), x, guard);
+            let zero = self.s.m.i32(0);
+            let gate = self.begin_guarded(guard);
+            let (h, byte) = self.memory(lo, hi, None, false);
+            let words = self.raw_load_words(h, byte, None, 0, u32::from(n), 4);
+            let pairs: Vec<(V, V)> = words.into_iter().map(|w| (w, zero)).collect();
+            let words = self.end_guarded(gate, &pairs);
+            for (k, x) in words.into_iter().enumerate() {
+                self.write(inst, Reg::V(reg + k as u8), x, guard);
             }
             return Ok(());
         }
@@ -3837,7 +4094,7 @@ impl<'a> Lower<'a> {
         };
         let (mut lo, mut hi) = (word(self, 0)?, word(self, 1)?);
         let c = self.cur;
-        let (i32t, res) = (self.s.t.i32, self.s.t.res_ret);
+        let i32t = self.s.t.i32;
         if !matches!(soffset, Operand::Scalar { code: NULL, .. }) {
             // An offset register counts up from the address.
             let so = self.operand(inst, &soffset)?;
@@ -3847,25 +4104,14 @@ impl<'a> Lower<'a> {
             hi = self.s.m.bin(c, Bin::Add, hi, carry);
             lo = sum;
         }
-        let (iu, align) = (self.s.m.undef(i32t), self.s.m.i32(4));
         for first in (0..count).step_by(4) {
             let n = (count - first).min(4);
             let (lo, hi) = self.address_plus(lo, hi, offset + 4 * i32::from(first));
-            let (h, byte) = self.memory(lo, hi, None, false);
-            let c = self.cur;
-            let mask = self.s.m.i8((1u8 << n) - 1);
-            let r = self.s.op(
-                c,
-                "rawBufferLoad.f32",
-                Attr::ReadOnly,
-                res,
-                139,
-                &[h, byte, iu, mask, align],
-            );
-            for k in 0..n {
-                let x = self.s.m.extract(c, r, u32::from(k));
-                let x = self.as_int(x);
-                self.write(inst, Reg::S(code + first + k), x, None);
+            let (copy, base, byte, _) = self.memory_lookup(lo, hi, None, false);
+            let h = self.memory_handle_uniform(base, copy);
+            let words = self.raw_load_words(h, byte, None, 0, u32::from(n), 4);
+            for (k, x) in words.into_iter().enumerate() {
+                self.write(inst, Reg::S(code + first + k as u8), x, None);
             }
         }
         Ok(())
